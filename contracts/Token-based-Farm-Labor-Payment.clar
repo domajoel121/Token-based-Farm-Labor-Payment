@@ -11,6 +11,7 @@
 (define-constant ERR_FARM_NOT_FOUND (err u107))
 (define-constant ERR_ALREADY_REGISTERED (err u108))
 (define-constant ERR_INVALID_DURATION (err u109))
+(define-constant ERR_INSUFFICIENT_HISTORY (err u110))
 
 (define-constant BLOCKS_PER_WEEK u1008)
 (define-constant BLOCKS_PER_DAY u144)
@@ -76,6 +77,18 @@
     }
 )
 
+(define-map worker-performance-scores
+    { worker: principal }
+    {
+        consistency-score: uint,
+        total-weeks-worked: uint,
+        on-time-releases: uint,
+        total-releases: uint,
+        average-hours-per-week: uint,
+        last-updated: uint,
+    }
+)
+
 (define-read-only (get-farm-info (farm-id uint))
     (map-get? farms { farm-id: farm-id })
 )
@@ -135,6 +148,38 @@
     )
 )
 
+(define-read-only (get-worker-performance (worker principal))
+    (map-get? worker-performance-scores { worker: worker })
+)
+
+(define-read-only (calculate-performance-rating (worker principal))
+    (match (get-worker-performance worker)
+        performance-data (let (
+                (consistency (get consistency-score performance-data))
+                (release-ratio (if (> (get total-releases performance-data) u0)
+                    (/ (* (get on-time-releases performance-data) u100)
+                        (get total-releases performance-data)
+                    )
+                    u0
+                ))
+                (activity-score (let ((weeks-score (* (get total-weeks-worked performance-data) u5)))
+                    (if (< weeks-score u100)
+                        weeks-score
+                        u100
+                    )
+                ))
+            )
+            (ok (let ((final-score (/ (+ consistency release-ratio activity-score) u3)))
+                (if (< final-score u100)
+                    final-score
+                    u100
+                )
+            ))
+        )
+        ERR_WORKER_NOT_FOUND
+    )
+)
+
 (define-public (register-farm
         (name (string-ascii 50))
         (location (string-ascii 100))
@@ -186,6 +231,15 @@
             total-earned: u0,
             active: true,
             registered-at: current-height,
+        })
+
+        (map-set worker-performance-scores { worker: tx-sender } {
+            consistency-score: u50,
+            total-weeks-worked: u0,
+            on-time-releases: u0,
+            total-releases: u0,
+            average-hours-per-week: u0,
+            last-updated: current-height,
         })
 
         (map-set farms { farm-id: farm-id }
@@ -301,6 +355,7 @@
             (merge farm-data { total-paid: (+ (get total-paid farm-data) amount) })
         )
 
+        (try! (update-performance-on-release worker payment-data))
         (ok true)
     )
 )
@@ -362,5 +417,85 @@
     (if (is-payment-ready payment-id)
         (release-payment payment-id)
         (ok false)
+    )
+)
+
+(define-private (update-performance-on-release
+        (worker principal)
+        (payment-data {
+            worker: principal,
+            farm-id: uint,
+            amount: uint,
+            locked-at: uint,
+            release-at: uint,
+            released: bool,
+            work-hours: uint,
+            week-number: uint,
+        })
+    )
+    (let (
+            (performance-data (unwrap! (get-worker-performance worker) ERR_WORKER_NOT_FOUND))
+            (is-on-time (>= stacks-block-height (get release-at payment-data)))
+            (new-total-releases (+ (get total-releases performance-data) u1))
+            (new-on-time-releases (if is-on-time
+                (+ (get on-time-releases performance-data) u1)
+                (get on-time-releases performance-data)
+            ))
+            (new-total-weeks (+ (get total-weeks-worked performance-data) u1))
+            (new-consistency (if (and (> new-total-weeks u4) is-on-time)
+                (let ((score-increase (+ (get consistency-score performance-data) u5)))
+                    (if (< score-increase u100)
+                        score-increase
+                        u100
+                    )
+                )
+                (if (and (> new-total-weeks u4) (not is-on-time))
+                    (let ((current-score (get consistency-score performance-data)))
+                        (if (> current-score u3)
+                            (- current-score u3)
+                            u0
+                        )
+                    )
+                    (get consistency-score performance-data)
+                )
+            ))
+        )
+        (map-set worker-performance-scores { worker: worker } {
+            consistency-score: new-consistency,
+            total-weeks-worked: new-total-weeks,
+            on-time-releases: new-on-time-releases,
+            total-releases: new-total-releases,
+            average-hours-per-week: (/
+                (+
+                    (* (get average-hours-per-week performance-data)
+                        (- new-total-weeks u1)
+                    )
+                    (get work-hours payment-data)
+                )
+                new-total-weeks
+            ),
+            last-updated: stacks-block-height,
+        })
+        (ok true)
+    )
+)
+
+(define-public (get-worker-performance-summary (worker principal))
+    (match (get-worker-performance worker)
+        performance-data (let ((rating-result (unwrap! (calculate-performance-rating worker) ERR_WORKER_NOT_FOUND)))
+            (ok {
+                performance-rating: rating-result,
+                consistency-score: (get consistency-score performance-data),
+                total-weeks-worked: (get total-weeks-worked performance-data),
+                release-success-rate: (if (> (get total-releases performance-data) u0)
+                    (/ (* (get on-time-releases performance-data) u100)
+                        (get total-releases performance-data)
+                    )
+                    u0
+                ),
+                average-hours: (get average-hours-per-week performance-data),
+            })
+        )
+        ERR_WORKER_NOT_FOUND
     )
 )
