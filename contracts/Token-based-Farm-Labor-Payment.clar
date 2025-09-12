@@ -12,15 +12,28 @@
 (define-constant ERR_ALREADY_REGISTERED (err u108))
 (define-constant ERR_INVALID_DURATION (err u109))
 (define-constant ERR_INSUFFICIENT_HISTORY (err u110))
+(define-constant ERR_DISPUTE_NOT_FOUND (err u111))
+(define-constant ERR_DISPUTE_ALREADY_EXISTS (err u112))
+(define-constant ERR_DISPUTE_ALREADY_RESOLVED (err u113))
+(define-constant ERR_INVALID_DISPUTE_STATUS (err u114))
+(define-constant ERR_ALREADY_VOTED (err u115))
+(define-constant ERR_VOTE_PERIOD_ENDED (err u116))
+(define-constant ERR_INSUFFICIENT_VOTES (err u117))
 
 (define-constant BLOCKS_PER_WEEK u1008)
 (define-constant BLOCKS_PER_DAY u144)
 (define-constant MIN_PAYMENT_AMOUNT u1000)
 (define-constant MAX_WORKERS_PER_FARM u100)
+(define-constant DISPUTE_VOTING_PERIOD u1008)
+(define-constant MIN_VOTES_REQUIRED u3)
+(define-constant DISPUTE_STATUS_PENDING u0)
+(define-constant DISPUTE_STATUS_RESOLVED u1)
+(define-constant DISPUTE_STATUS_DISMISSED u2)
 
 (define-data-var total-farms uint u0)
 (define-data-var total-workers uint u0)
 (define-data-var total-payments uint u0)
+(define-data-var total-disputes uint u0)
 
 (define-map farms
     { farm-id: uint }
@@ -89,6 +102,38 @@
     }
 )
 
+(define-map disputes
+    { dispute-id: uint }
+    {
+        payment-id: uint,
+        disputant: principal,
+        reason: (string-ascii 200),
+        status: uint,
+        created-at: uint,
+        voting-ends-at: uint,
+        votes-for: uint,
+        votes-against: uint,
+        resolved-at: (optional uint),
+        resolution: (optional bool),
+    }
+)
+
+(define-map dispute-votes
+    {
+        dispute-id: uint,
+        voter: principal,
+    }
+    {
+        vote: bool,
+        voted-at: uint,
+    }
+)
+
+(define-map payment-disputes
+    { payment-id: uint }
+    { dispute-id: uint }
+)
+
 (define-read-only (get-farm-info (farm-id uint))
     (map-get? farms { farm-id: farm-id })
 )
@@ -124,8 +169,50 @@
         total-farms: (var-get total-farms),
         total-workers: (var-get total-workers),
         total-payments: (var-get total-payments),
+        total-disputes: (var-get total-disputes),
         current-week: (get-current-week),
     }
+)
+
+(define-read-only (get-dispute-info (dispute-id uint))
+    (map-get? disputes { dispute-id: dispute-id })
+)
+
+(define-read-only (get-payment-dispute (payment-id uint))
+    (map-get? payment-disputes { payment-id: payment-id })
+)
+
+(define-read-only (get-dispute-vote
+        (dispute-id uint)
+        (voter principal)
+    )
+    (map-get? dispute-votes {
+        dispute-id: dispute-id,
+        voter: voter,
+    })
+)
+
+(define-read-only (is-dispute-active (dispute-id uint))
+    (match (get-dispute-info dispute-id)
+        dispute-data (and
+            (is-eq (get status dispute-data) DISPUTE_STATUS_PENDING)
+            (< stacks-block-height (get voting-ends-at dispute-data))
+        )
+        false
+    )
+)
+
+(define-read-only (can-resolve-dispute (dispute-id uint))
+    (match (get-dispute-info dispute-id)
+        dispute-data (and
+            (is-eq (get status dispute-data) DISPUTE_STATUS_PENDING)
+            (>= stacks-block-height (get voting-ends-at dispute-data))
+            (>= (+ (get votes-for dispute-data) (get votes-against dispute-data))
+                MIN_VOTES_REQUIRED
+            )
+        )
+        false
+    )
 )
 
 (define-read-only (calculate-weekly-payment
@@ -497,5 +584,123 @@
             })
         )
         ERR_WORKER_NOT_FOUND
+    )
+)
+
+(define-public (create-dispute
+        (payment-id uint)
+        (reason (string-ascii 200))
+    )
+    (let (
+            (payment-data (unwrap! (get-payment-info payment-id) ERR_INVALID_AMOUNT))
+            (worker (get worker payment-data))
+            (farm-data (unwrap! (get-farm-info (get farm-id payment-data))
+                ERR_FARM_NOT_FOUND
+            ))
+            (dispute-id (+ (var-get total-disputes) u1))
+            (current-height stacks-block-height)
+            (voting-ends (+ current-height DISPUTE_VOTING_PERIOD))
+        )
+        (asserts! (> (len reason) u0) ERR_INVALID_AMOUNT)
+        (asserts!
+            (or
+                (is-eq tx-sender worker)
+                (is-eq tx-sender (get owner farm-data))
+            )
+            ERR_UNAUTHORIZED
+        )
+        (asserts! (is-none (get-payment-dispute payment-id))
+            ERR_DISPUTE_ALREADY_EXISTS
+        )
+
+        (map-set disputes { dispute-id: dispute-id } {
+            payment-id: payment-id,
+            disputant: tx-sender,
+            reason: reason,
+            status: DISPUTE_STATUS_PENDING,
+            created-at: current-height,
+            voting-ends-at: voting-ends,
+            votes-for: u0,
+            votes-against: u0,
+            resolved-at: none,
+            resolution: none,
+        })
+
+        (map-set payment-disputes { payment-id: payment-id } { dispute-id: dispute-id })
+        (var-set total-disputes dispute-id)
+        (ok dispute-id)
+    )
+)
+
+(define-public (vote-on-dispute
+        (dispute-id uint)
+        (vote bool)
+    )
+    (let (
+            (dispute-data (unwrap! (get-dispute-info dispute-id) ERR_DISPUTE_NOT_FOUND))
+            (current-height stacks-block-height)
+        )
+        (asserts! (is-eq (get status dispute-data) DISPUTE_STATUS_PENDING)
+            ERR_DISPUTE_ALREADY_RESOLVED
+        )
+        (asserts! (< current-height (get voting-ends-at dispute-data))
+            ERR_VOTE_PERIOD_ENDED
+        )
+        (asserts! (is-none (get-dispute-vote dispute-id tx-sender))
+            ERR_ALREADY_VOTED
+        )
+
+        (map-set dispute-votes {
+            dispute-id: dispute-id,
+            voter: tx-sender,
+        } {
+            vote: vote,
+            voted-at: current-height,
+        })
+
+        (if vote
+            (map-set disputes { dispute-id: dispute-id }
+                (merge dispute-data { votes-for: (+ (get votes-for dispute-data) u1) })
+            )
+            (map-set disputes { dispute-id: dispute-id }
+                (merge dispute-data { votes-against: (+ (get votes-against dispute-data) u1) })
+            )
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (resolve-dispute (dispute-id uint))
+    (let (
+            (dispute-data (unwrap! (get-dispute-info dispute-id) ERR_DISPUTE_NOT_FOUND))
+            (total-votes (+ (get votes-for dispute-data) (get votes-against dispute-data)))
+            (votes-for (get votes-for dispute-data))
+            (votes-against (get votes-against dispute-data))
+            (resolution-favor (> votes-for votes-against))
+            (current-height stacks-block-height)
+        )
+        (asserts! (is-eq (get status dispute-data) DISPUTE_STATUS_PENDING)
+            ERR_DISPUTE_ALREADY_RESOLVED
+        )
+        (asserts! (>= current-height (get voting-ends-at dispute-data))
+            ERR_VOTE_PERIOD_ENDED
+        )
+        (asserts! (>= total-votes MIN_VOTES_REQUIRED) ERR_INSUFFICIENT_VOTES)
+
+        (let ((new-status (if resolution-favor
+                DISPUTE_STATUS_RESOLVED
+                DISPUTE_STATUS_DISMISSED
+            )))
+            (map-set disputes { dispute-id: dispute-id }
+                (merge dispute-data {
+                    status: new-status,
+                    resolved-at: (some current-height),
+                    resolution: (some resolution-favor),
+                })
+            )
+        )
+
+        (ok resolution-favor)
     )
 )
