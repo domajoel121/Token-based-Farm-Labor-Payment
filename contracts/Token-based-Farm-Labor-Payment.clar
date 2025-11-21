@@ -258,6 +258,37 @@
     }
 )
 
+(define-read-only (get-farm-dashboard (farm-id uint))
+    (match (get-farm-info farm-id)
+        farm-data (let (
+                (farm-balance (get-farm-balance farm-id))
+                (bonus-pool (default-to {
+                    balance: u0,
+                    allocated: u0,
+                    total-distributed: u0,
+                    last-updated: u0,
+                }
+                    (get-bonus-pool farm-id)
+                ))
+            )
+            (some {
+                farm-id: farm-id,
+                owner: (get owner farm-data),
+                name: (get name farm-data),
+                location: (get location farm-data),
+                active: (get active farm-data),
+                worker-count: (get worker-count farm-data),
+                total-paid: (get total-paid farm-data),
+                balance: farm-balance,
+                bonus-balance: (get balance bonus-pool),
+                bonus-allocated: (get allocated bonus-pool),
+                bonus-distributed: (get total-distributed bonus-pool),
+            })
+        )
+        none
+    )
+)
+
 (define-read-only (get-dispute-info (dispute-id uint))
     (map-get? disputes { dispute-id: dispute-id })
 )
@@ -838,7 +869,9 @@
                 allocated: u0,
                 total-distributed: u0,
                 last-updated: u0,
-            } (get-bonus-pool farm-id)))
+            }
+                (get-bonus-pool farm-id)
+            ))
             (current-height stacks-block-height)
         )
         (asserts! (is-eq tx-sender (get owner farm-data)) ERR_UNAUTHORIZED)
@@ -870,7 +903,8 @@
             (current-height stacks-block-height)
         )
         (asserts! (is-eq tx-sender (get owner farm-data)) ERR_UNAUTHORIZED)
-        (asserts! (< bonus-type u4) ERR_INVALID_BONUS_TYPE) ;; 0-3 valid types
+        (asserts! (< bonus-type u4) ERR_INVALID_BONUS_TYPE)
+        ;; 0-3 valid types
         (asserts! (> (len name) u0) ERR_INVALID_AMOUNT)
         (asserts! (> (len description) u0) ERR_INVALID_AMOUNT)
         (asserts! (> amount u0) ERR_INVALID_AMOUNT)
@@ -905,15 +939,20 @@
             (current-height stacks-block-height)
             (bonus-type (get bonus-type bonus-type-data))
             (eligible (if (is-eq bonus-type BONUS_TYPE_MILESTONE)
-                (let ((total-hours (fold + (map get-weekly-hours-for-worker
-                        (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9)
-                    ) u0)))
+                (let ((total-hours (fold +
+                        (map get-weekly-hours-for-worker
+                            (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9)
+                        )
+                        u0
+                    )))
                     (>= total-hours MILESTONE_HOURS_THRESHOLD)
                 )
                 (if (is-eq bonus-type BONUS_TYPE_SEASONAL)
                     (>= (get total-weeks-worked performance-data) u12) ;; 3 months
                     (if (is-eq bonus-type BONUS_TYPE_PERFORMANCE)
-                        (>= (get consistency-score performance-data) MIN_PERFORMANCE_FOR_BONUS)
+                        (>= (get consistency-score performance-data)
+                            MIN_PERFORMANCE_FOR_BONUS
+                        )
                         (if (is-eq bonus-type BONUS_TYPE_CUSTOM)
                             true ;; Custom bonuses are manually evaluated
                             false ;; Default to ineligible
@@ -947,9 +986,15 @@
     (let (
             (bonus-type-data (unwrap! (get-bonus-type bonus-type-id) ERR_BONUS_TYPE_NOT_FOUND))
             (worker-data (unwrap! (get-worker-info worker) ERR_WORKER_NOT_FOUND))
-            (farm-data (unwrap! (get-farm-info (get farm-id bonus-type-data)) ERR_FARM_NOT_FOUND))
-            (bonus-pool (unwrap! (get-bonus-pool (get farm-id bonus-type-data)) ERR_BONUS_POOL_NOT_FOUND))
-            (eligibility-data (unwrap! (get-worker-bonus-eligibility worker bonus-type-id) ERR_BONUS_INELIGIBLE))
+            (farm-data (unwrap! (get-farm-info (get farm-id bonus-type-data))
+                ERR_FARM_NOT_FOUND
+            ))
+            (bonus-pool (unwrap! (get-bonus-pool (get farm-id bonus-type-data))
+                ERR_BONUS_POOL_NOT_FOUND
+            ))
+            (eligibility-data (unwrap! (get-worker-bonus-eligibility worker bonus-type-id)
+                ERR_BONUS_INELIGIBLE
+            ))
             (bonus-id (+ (var-get total-bonuses) u1))
             (bonus-amount (get amount bonus-type-data))
             (current-height stacks-block-height)
@@ -958,8 +1003,12 @@
         (asserts! (is-eq tx-sender (get owner farm-data)) ERR_UNAUTHORIZED)
         (asserts! (get active bonus-type-data) ERR_INVALID_BONUS_TYPE)
         (asserts! (get eligible eligibility-data) ERR_BONUS_INELIGIBLE)
-        (asserts! (>= (get balance bonus-pool) bonus-amount) ERR_INSUFFICIENT_BONUS_POOL)
-        (asserts! (is-eq (get farm-id worker-data) (get farm-id bonus-type-data)) ERR_UNAUTHORIZED)
+        (asserts! (>= (get balance bonus-pool) bonus-amount)
+            ERR_INSUFFICIENT_BONUS_POOL
+        )
+        (asserts! (is-eq (get farm-id worker-data) (get farm-id bonus-type-data))
+            ERR_UNAUTHORIZED
+        )
 
         (map-set worker-bonuses { bonus-id: bonus-id } {
             worker: worker,
@@ -972,15 +1021,17 @@
             released-at: none,
         })
 
-        (map-set bonus-pools { farm-id: (get farm-id bonus-type-data) } (merge bonus-pool {
-            balance: (- (get balance bonus-pool) bonus-amount),
-        }))
+        (map-set bonus-pools { farm-id: (get farm-id bonus-type-data) }
+            (merge bonus-pool { balance: (- (get balance bonus-pool) bonus-amount) })
+        )
 
         (let ((worker-bonus-stats (default-to {
                 total-earned: u0,
                 total-bonuses: u0,
                 last-bonus-at: u0,
-            } (get-worker-bonus-stats worker))))
+            }
+                (get-worker-bonus-stats worker)
+            )))
             (map-set worker-total-bonuses { worker: worker } {
                 total-earned: (get total-earned worker-bonus-stats),
                 total-bonuses: (+ (get total-bonuses worker-bonus-stats) u1),
@@ -998,33 +1049,43 @@
             (bonus-data (unwrap! (get-worker-bonus bonus-id) ERR_BONUS_NOT_FOUND))
             (worker (get worker bonus-data))
             (amount (get amount bonus-data))
-            (bonus-pool (unwrap! (get-bonus-pool (get farm-id bonus-data)) ERR_BONUS_POOL_NOT_FOUND))
+            (bonus-pool (unwrap! (get-bonus-pool (get farm-id bonus-data))
+                ERR_BONUS_POOL_NOT_FOUND
+            ))
             (worker-bonus-stats (default-to {
                 total-earned: u0,
                 total-bonuses: u0,
                 last-bonus-at: u0,
-            } (get-worker-bonus-stats worker)))
+            }
+                (get-worker-bonus-stats worker)
+            ))
             (current-height stacks-block-height)
         )
         (asserts! (not (get released bonus-data)) ERR_BONUS_ALREADY_RELEASED)
-        (asserts! (>= current-height (get release-at bonus-data)) ERR_BONUS_RELEASE_TIME_NOT_REACHED)
+        (asserts! (>= current-height (get release-at bonus-data))
+            ERR_BONUS_RELEASE_TIME_NOT_REACHED
+        )
         (asserts! (is-eq tx-sender worker) ERR_UNAUTHORIZED)
 
         (try! (ft-transfer? farm-token amount CONTRACT_OWNER worker))
 
-        (map-set worker-bonuses { bonus-id: bonus-id } (merge bonus-data {
-            released: true,
-            released-at: (some current-height),
-        }))
+        (map-set worker-bonuses { bonus-id: bonus-id }
+            (merge bonus-data {
+                released: true,
+                released-at: (some current-height),
+            })
+        )
 
-        (map-set bonus-pools { farm-id: (get farm-id bonus-data) } (merge bonus-pool {
-            total-distributed: (+ (get total-distributed bonus-pool) amount),
-            last-updated: current-height,
-        }))
+        (map-set bonus-pools { farm-id: (get farm-id bonus-data) }
+            (merge bonus-pool {
+                total-distributed: (+ (get total-distributed bonus-pool) amount),
+                last-updated: current-height,
+            })
+        )
 
-        (map-set worker-total-bonuses { worker: worker } (merge worker-bonus-stats {
-            total-earned: (+ (get total-earned worker-bonus-stats) amount),
-        }))
+        (map-set worker-total-bonuses { worker: worker }
+            (merge worker-bonus-stats { total-earned: (+ (get total-earned worker-bonus-stats) amount) })
+        )
 
         (ok true)
     )
@@ -1032,5 +1093,6 @@
 
 ;; Helper function for milestone bonus eligibility
 (define-private (get-weekly-hours-for-worker (week uint))
-    u0 ;; Simplified - in real implementation would calculate from worker-weekly-earnings
+    u0
+    ;; Simplified - in real implementation would calculate from worker-weekly-earnings
 )
